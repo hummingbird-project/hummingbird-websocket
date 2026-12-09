@@ -48,7 +48,18 @@ public struct WebSocketHandlerReference<RequestContext: WebSocketRequestContext>
         self.handler = .init(nil)
     }
 
-    let handler: NIOLockedValueBox<Value?>
+    func takeHandler() -> Value? {
+        self.handler.withLockedValue {
+            let value = $0
+            $0 = nil
+            return value
+        }
+    }
+    func setHandler(_ value: Value) {
+        self.handler.withLockedValue { $0 = value }
+    }
+
+    private let handler: NIOLockedValueBox<Value?>
 }
 
 /// Request context protocol requirement for routers that support WebSockets
@@ -92,7 +103,7 @@ extension RouterMethods {
             case .dontUpgrade:
                 return .init(status: .methodNotAllowed)
             case .upgrade(let headers):
-                context.webSocket.handler.withLockedValue { $0 = WebSocketHandlerReference.Value(context: context, handler: handler) }
+                context.webSocket.setHandler(WebSocketHandlerReference.Value(context: context, handler: handler))
                 return .init(status: .ok, headers: headers)
             }
         }
@@ -126,7 +137,7 @@ public struct WebSocketUpgradeMiddleware<Context: WebSocketRequestContext>: Rout
         case .dontUpgrade:
             return .init(status: .methodNotAllowed)
         case .upgrade(let headers):
-            context.webSocket.handler.withLockedValue { $0 = .init(context: context, handler: self.handler) }
+            context.webSocket.setHandler(WebSocketHandlerReference.Value(context: context, handler: self.handler))
             return .init(status: .ok, headers: headers)
         }
     }
@@ -172,9 +183,12 @@ extension HTTP1WebSocketUpgradeChannel {
             promise.completeWithTask {
                 let request = Request(head: head, body: .init(buffer: .init()))
                 let context = WSResponder.Context(source: .init(channel: channel, logger: logger))
+                // ensure we clear the handler to avoid circular reference
+                defer { _ = context.webSocket.takeHandler() }
                 do {
                     let response = try await webSocketResponder.respond(to: request, context: context)
-                    if response.status == .ok, let webSocketHandler = context.webSocket.handler.withLockedValue({ $0 }) {
+                    let webSocketHandler = context.webSocket.takeHandler()
+                    if response.status == .ok, let webSocketHandler {
                         let (headers, extensions) = try Self.webSocketExtensionNegotiation(
                             extensionBuilders: configuration.ws.extensions,
                             requestHeaders: head.headerFields,
